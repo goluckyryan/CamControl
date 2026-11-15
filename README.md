@@ -342,6 +342,7 @@ motion-only sequences have no uniform speed to describe.
 | `bin/status [session]` | frames, gaps, capture rate, disk |
 | `bin/make-movie [session]` | session frames -> mp4 |
 | `bin/folder-movie FOLDER` | **any** folder of images -> mp4 |
+| `install.sh -t <time>` | record at every boot, unattended — see [Running at boot](#running-at-boot) |
 
 `run.sh` takes `-t` / `-time`, `-ss` / `-single-shot`, `-n` / `-dry-run` and
 `-h` / `-help`; everything else is passed straight through to `bin/capture`.
@@ -361,6 +362,64 @@ options plus `-size WxH` and `-recursive`.
 
 Every default these flags override lives in `config.sh`; all of them are
 listed in [Every value config.sh controls](#every-value-configsh-controls).
+
+## Running at boot
+
+```bash
+./install.sh -t 10m          # a frame every ten minutes, from every boot on
+```
+
+That writes `~/.config/systemd/user/CamControl.service` and starts it. It is a
+**user** service, so the capture runs as you, with your `/dev/video` access and
+your `config.sh` — no root, nothing in `/etc`.
+
+Anything `run.sh` accepts can go with it, and the interval is checked before
+anything is installed:
+
+```bash
+./install.sh -t 5m -motion   # five-minute frames, plus one on movement
+./install.sh -motion-only -2k
+./install.sh -n -t 10m       # print the unit and the command, install nothing
+./install.sh -uninstall      # stop it, disable it, delete the unit
+```
+
+Three flags are refused: `-b` (systemd has to own the process), `-I` (there is
+no terminal to type at) and `-ss` (nothing to supervise).
+
+Once it is in:
+
+| | |
+|---|---|
+| `systemctl --user status CamControl` | is it running |
+| `systemctl --user stop CamControl` | stop this session — the same clean stop as `bin/stop` |
+| `systemctl --user restart CamControl` | stop it and start a fresh session |
+| `journalctl --user -u CamControl -f` | watch it start |
+
+`bin/status`, `bin/stop` and `bin/make-movie` all work on the service's session
+exactly as on a hand-typed one; its own log is `sessions/<id>/capture.log`, and
+only the startup lines before the session folder exists go to the journal.
+
+Three things worth knowing:
+
+- **Lingering.** A user service only exists while you are logged in, so
+  `install.sh` turns on lingering (`loginctl enable-linger`) — it asks for sudo
+  if it has to. Without it the capture starts when you log in, not at boot.
+- **It retries.** A USB camera is often not enumerated yet when the user
+  manager starts at boot, so the unit is `Restart=always` with a ten-second
+  gap: a camera plugged in later is picked up, and a reboot while the service
+  runs simply opens a new session on the way back.
+- **It never stops on its own.** `MIN_FREE_MB` (`config.sh`) is checked when a
+  session *starts*, not while it runs, so a `-t 10m` left alone for months will
+  eventually fill the disk — at which point the service fails its start check
+  and keeps retrying rather than overrunning. Clear out old `sessions/` folders,
+  or point `SESSIONS_DIR` at a disk you can afford.
+
+To change the interval, run the installer again — it rewrites the unit and
+restarts the service:
+
+```bash
+./install.sh -t 5m
+```
 
 ## Talking to a session while it runs
 
@@ -626,6 +685,7 @@ larger than 1.5x the interval, with the timestamp.
 
 ```
 run.sh                    front door: -t for an interval, -ss for one shot
+install.sh                install CamControl.service: that same run, at every boot
 config.sh                 all defaults, including the FIX_* camera settings
 lib/common.sh             paths, logging, interval validation, disk guard
 lib/camera.sh             device detection, format probe, applying fixed controls,
