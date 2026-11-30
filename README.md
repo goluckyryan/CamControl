@@ -342,6 +342,10 @@ motion-only sequences have no uniform speed to describe.
 | `bin/status [session]` | frames, gaps, capture rate, disk |
 | `bin/make-movie [session]` | session frames -> mp4 |
 | `bin/folder-movie FOLDER` | **any** folder of images -> mp4 |
+| `bin/resize-movie FILE` | re-encode an existing video smaller, e.g. 4K -> 1K |
+| `bin/to-gif FILE` | video -> animated GIF, palette built for that video |
+| `bin/pull-session HOST ID DEST` | copy a remote session's new frames here, filed into one folder per day |
+| `bin/days-movie DEST` | day folders -> mp4, optionally the same hours of each day |
 | `install.sh -t <time>` | record at every boot, unattended — see [Running at boot](#running-at-boot) |
 
 `run.sh` takes `-t` / `-time`, `-ss` / `-single-shot`, `-n` / `-dry-run` and
@@ -356,9 +360,46 @@ and `-motion` / `-motion-only` /
 0.1), and `-hot` / `-no-hot` (save the watched frame directly, or reopen
 and settle).
 
-`bin/make-movie` takes `-fps N`, `-timestamp`, `-deflicker`,
-`-preset P`, `-crf N`, `-out PATH`. `bin/folder-movie` takes the same
-options plus `-size WxH` and `-recursive`.
+`bin/make-movie` takes `-fps N`, `-speed N`, `-cut SEC`, `-from WHEN`,
+`-to WHEN`, `-timestamp`, `-deflicker`, `-preset P`, `-crf N`, `-out PATH`.
+`bin/folder-movie` takes
+`-fps N`, `-timestamp`, `-deflicker`, `-preset P`, `-crf N`, `-out PATH`,
+`-size WxH` and `-recursive`; it plays every image for the same instant, since
+a folder from elsewhere has no clock in it.
+
+`-from` and `-to` take a date or date and time (`2026-11-04`,
+`"2026-11-04 16:45"`), both ends inclusive, so a slice can be rendered without
+touching the frames. A range gets its own default filename
+(`helios_<session>_<from>..<to>.mp4`) rather than overwriting the whole
+session's movie; `-out PATH` sets the name outright.
+
+`bin/resize-movie` re-encodes one existing video at a smaller size instead of
+building one from frames: `-1k` / `-2k` / `-4k` fit it inside the same ceilings
+`run.sh` uses, the aspect ratio is kept and the source is never touched. The
+default name is `<name>_1K.mp4` beside the input; `-out PATH` overrides it and
+is refused if it would overwrite the input.
+
+A session's frames are not evenly spaced: motion triggers add frames between the
+scheduled ones, and a camera that was off adds gaps. `bin/make-movie` reads the
+time out of every filename and holds each frame for the time that really passed
+until the next one, scaled by one speed factor — so a second of video covers the
+same amount of real time everywhere instead of every frame getting an equal
+instant. `-speed N` sets how many real seconds one second of video covers
+(default: the median spacing times `-fps`), and `-cut SEC` drops dead gaps
+(camera off or asleep) instead of holding the last frame through them; `-cut 0`
+keeps every gap. Both are printed before the encode.
+
+`bin/to-gif` turns a video into an animated GIF (`<name>.gif` beside it by
+default). It builds a palette from the video itself and redraws only the changed
+part of each frame. By default it keeps every frame, up to 50 fps (the fastest
+rate GIF viewers play), at 640 px wide with a light denoise and `bayer`
+dithering. Sensor noise changes every pixel of every frame and GIF stores all of
+it, so the denoise roughly halves the file. `-width W`, `-fps N`, `-start T`,
+`-dur T`, `-colors N`, `-dither bayer|none|sierra2_4a`, `-no-denoise`, `-loop N`
+and `-out PATH` adjust it. `-skip N` keeps 1 frame in every N but still plays at
+`-fps`, so the GIF is N times shorter and faster with motion just as smooth;
+lowering `-fps` instead keeps the length and makes motion choppier. Expect about 1.6 MB per second of GIF at 640 wide and
+24 fps; width and fps are the main levers on size.
 
 Every default these flags override lives in `config.sh`; all of them are
 listed in [Every value config.sh controls](#every-value-configsh-controls).
@@ -594,6 +635,64 @@ It handles the things that break a naive `ffmpeg -pattern_type glob`:
 
 Accepts jpg, jpeg, png, bmp, tif, tiff, webp, gif.
 
+## Pulling a session from another Pi
+
+`bin/pull-session` copies a session from a remote capture box over ssh and
+files the frames into one folder per day (`YYYY-MM-DD-ddd`, e.g.
+`2026-11-23-mon`), by the date in each filename:
+
+```sh
+./bin/pull-session pi5-dudu 2026-11-18_172715 helios_moving            # once
+./bin/pull-session pi5-dudu 2026-11-18_172715 helios_moving -every 10  # keep up while it runs
+```
+
+```
+sessions/helios_moving/
+├── 2026-11-18-wed/ 2026-11-19-thu/ ...   # YYYYMMDD-HHMMSS.jpg, one folder per day
+├── session.json  controls.json   # copied from the remote session
+└── .incoming/                    # staging; empty between runs
+```
+
+It reads `~/CamControl/sessions/<ID>/frames/` on `HOST` (any name ssh accepts,
+key login required) and transfers only the frames not already filed, so it is
+safe to re-run or put on a timer, and it never changes anything on the remote
+side. A bare `DEST` name means `sessions/<name>`. Frames are staged in `.incoming/`
+and moved into place afterwards; an interrupted run is finished by the next.
+A name already filed is never overwritten. If its contents differ, the new copy
+is left in `.incoming/` with a warning. `-dry-run` shows what would happen.
+
+`bin/make-movie` expects a session's single `frames/` folder, so for this
+layout use `bin/days-movie`. It picks a range of days, and optionally the same
+hours of each day, then hands them to `bin/make-movie`. Nothing is copied: the
+frames are linked into a throwaway session that is removed afterwards.
+
+```sh
+./bin/days-movie helios_moving -from 2026-11-23 -to 2026-11-25 -hours 06:00-17:00
+# -> sessions/helios_moving/helios_moving_2026-11-23..2026-11-25_0600-1700.mp4
+```
+
+For different hours on different days, list each day with `-day` instead
+(repeatable, any number of ranges per day, no range = the whole day):
+
+```sh
+./bin/days-movie helios_moving -day "2026-11-23 06:00-17:00" \
+                               -day "2026-11-24 06:00-09:00 13:00-17:00" -fps 30
+```
+
+`examples/make_movie.sh` keeps such a list, plus the frame rate and other
+settings, at the top of a script: copy it into the folder of day folders, edit,
+and run it. `examples/make_gif.sh` does the same for `bin/to-gif`, converting
+the newest movie in that folder by default.
+
+`-from`/`-to` are days, inclusive (default: the first/last day folder).
+`-hours A-B` keeps frames from A up to but not including B, so `06:00-17:00` is
+exactly 11 hours (660 frames a day at 60 s). The overnight gaps are longer than
+`-cut`, so they are dropped and the days play back to back. The capture-time
+stamp is on by default (`-no-timestamp` turns it off). `-fps`, `-speed`, `-cut`,
+`-deflicker`, `-preset`, `-crf` and `-out` are passed to `bin/make-movie`. At the
+default speed each frame is one playback frame, so at 24 fps the three days above
+make 1980 frames, 82.5 s of video.
+
 ## Troubleshooting
 
 **"No usable capture device found"** — this Pi has 17 video nodes that are not
@@ -678,8 +777,10 @@ it is the last of the metadata that failed, not the picture. `bin/shot`,
 card name matches (the C920e does not produce them); any other ffmpeg output
 still shows. See `cam_hush_stderr` in `lib/camera.sh`.
 
-**Gaps in the video** — `bin/status` and `bin/make-movie` both report any gap
-larger than 1.5x the interval, with the timestamp.
+**Gaps in the video** — `bin/status` reports any gap larger than 1.5x the
+interval, with the timestamp. `bin/make-movie` cuts those dead gaps instead of
+holding the last frame through them, and prints how much time it left out; the
+clock is uniform across the rest.
 
 ## Layout
 
@@ -700,6 +801,8 @@ tools/session_report.py   frame stats
 tools/session_update.py   update session.json
 tools/gen_ass.py          timestamp overlay as subtitles (images never rewritten)
 tools/build_sequence.py   stage an arbitrary folder as an ordered sequence
+tools/timed_concat.py     lay timestamped frames on one uniform clock
+examples/                 per-folder movie and GIF scripts to copy and edit
 ```
 
 Encoding is software `libx264`: the Pi 5 has **no** hardware H.264 encoder. ffmpeg

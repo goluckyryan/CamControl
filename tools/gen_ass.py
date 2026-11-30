@@ -4,7 +4,9 @@
 usage: gen_ass.py FPS WIDTH HEIGHT OUT_ASS (-frames DIR | -list FILE)
 
   -frames DIR   a session frames/ directory (times come from the filenames)
-  -list FILE    "name<TAB>isotime" lines, as written by build_sequence.py
+  -list FILE    "name<TAB>isotime" lines, as written by build_sequence.py, or
+                "name<TAB>isotime<TAB>start<TAB>hold" as written by
+                timed_concat.py (start and hold already in video seconds)
 
 Flags take one dash, like every other command in this repo.
 
@@ -59,14 +61,20 @@ def main():
     g.add_argument("-list")
     a = ap.parse_args()
 
+    spans = []
     if a.frames:
         times = [t for _p, t in list_frames(a.frames)]
     else:
         times = []
         with open(a.list) as f:
             for line in f:
-                if "\t" in line:
-                    times.append(datetime.datetime.fromisoformat(line.rstrip("\n").split("\t", 1)[1]))
+                cols = line.rstrip("\n").split("\t")
+                if len(cols) < 2:
+                    continue
+                times.append(datetime.datetime.fromisoformat(cols[1]))
+                # timed_concat.py adds start and hold in video seconds; without
+                # them the track falls back to one frame per 1/fps.
+                spans.append((float(cols[2]), float(cols[3])) if len(cols) >= 4 else None)
     if not times:
         sys.exit("no timestamped images found")
 
@@ -77,8 +85,9 @@ def main():
 
     for i, t in enumerate(times):
         text = f"{t:%Y-%m-%d %H:%M:%S}   +{elapsed_label((t - t0).total_seconds())}"
+        start, hold = spans[i] if spans and spans[i] else (i / a.fps, 1 / a.fps)
         lines.append(
-            f"Dialogue: 0,{ts(i / a.fps)},{ts((i + 1) / a.fps)},stamp,,0,0,0,,{text}\n"
+            f"Dialogue: 0,{ts(start)},{ts(start + hold)},stamp,,0,0,0,,{text}\n"
         )
 
     with open(a.out, "w") as fh:

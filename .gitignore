@@ -4,3 +4,5 @@ preview.jpg
 *.pyc
 __pycache__/
 shot-*.jpg
+*.mp4
+*.gif

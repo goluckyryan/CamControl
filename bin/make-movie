@@ -12,20 +12,30 @@ usage: bin/make-movie [session] [options]
 
 One dash, long names included.
 
-      -fps N         playback rate (default ${OUT_FPS}); speedup = interval x fps
+      -fps N         playback rate (default ${OUT_FPS}); a typical frame lasts 1/fps
+      -speed N       real seconds per second of video
+                     (default: the median frame spacing x fps)
+      -cut SEC       gaps longer than this are dead time and are dropped, 0 keeps them
+                     (default: 1.5 x the session interval, 60 s with no interval)
+      -from WHEN     first frame, inclusive: 2026-11-04 or "2026-11-04 16:45"
+      -to WHEN       last frame, inclusive (default: the session's last frame)
       -timestamp     burn in capture time and elapsed time
       -deflicker     smooth residual brightness variation between frames
       -preset P      libx264 preset (default ${PRESET})
       -crf N         libx264 quality, lower is better (default ${CRF})
-      -out PATH      output file (default helios_<session>.mp4 in the session)
+      -out PATH      output file (default helios_<session>[_<range>].mp4 in the session)
   -h, -help          this text
 USAGE
 }
 
-SESSION=""; FPS="$OUT_FPS"; TIMESTAMP=0; DEFLICKER=0; OUT=""
+SESSION=""; FPS="$OUT_FPS"; CUT=""; SPEED=""; FROM=""; TO=""; TIMESTAMP=0; DEFLICKER=0; OUT=""
 while (( $# )); do
   case "$1" in
     -fps)        FPS="${2:?-fps needs a value}"; shift 2 ;;
+    -speed)      SPEED="${2:?-speed needs a value}"; shift 2 ;;
+    -cut)        CUT="${2:?-cut needs a value}"; shift 2 ;;
+    -from)       FROM="${2:?-from needs a value}"; shift 2 ;;
+    -to)         TO="${2:?-to needs a value}"; shift 2 ;;
     -preset)     PRESET="${2:?-preset needs a value}"; shift 2 ;;
     -crf)        CRF="${2:?-crf needs a value}"; shift 2 ;;
     -out)        OUT="${2:?-out needs a value}"; shift 2 ;;
@@ -39,6 +49,24 @@ done
 
 [[ "$FPS" =~ ^(0|[1-9][0-9]*)$ ]] && (( FPS > 0 )) \
   || die "-fps needs a whole number of frames per second, at least 1"
+if [[ -n "$CUT" ]]; then
+  [[ "$CUT" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "-cut needs seconds, 0 keeps every gap"
+fi
+if [[ -n "$SPEED" ]]; then
+  [[ "$SPEED" =~ ^[1-9][0-9]*$ ]] \
+    || die "-speed needs whole seconds of real time per second of video, e.g. 400"
+fi
+# Whatever date(1) understands; normalised so the tool's fromisoformat is safe.
+if [[ -n "$FROM" ]]; then
+  v="$(date -d "$FROM" +%Y-%m-%dT%H:%M:%S 2>/dev/null)" \
+    || die "-from '$FROM' is not a date/time (try '2026-11-04 16:45')"
+  FROM="$v"
+fi
+if [[ -n "$TO" ]]; then
+  v="$(date -d "$TO" +%Y-%m-%dT%H:%M:%S 2>/dev/null)" \
+    || die "-to '$TO' is not a date/time (try '2026-11-04 16:45')"
+  TO="$v"
+fi
 SDIR="$(resolve_session "$SESSION")" || die "no such session: '${SESSION:-<newest>}'"
 SID="$(basename "$SDIR")"
 [[ -d "$SDIR/frames" ]] || die "$SDIR has no frames/ directory"
@@ -64,12 +92,64 @@ if [[ -z "$W" || -z "$H" || "$W" == "0" ]]; then
                     -of csv=p=0 "$first" | tr ',' ' ')
 fi
 
-SPEEDUP="$(awk -v i="$IV" -v f="$FPS" 'BEGIN{printf "%.0f", i*f}')"
-VIDLEN="$(awk -v c="$COUNT" -v f="$FPS" 'BEGIN{printf "%.1f", c/f}')"
-REALLEN="$(awk -v c="$COUNT" -v i="$IV" 'BEGIN{printf "%.1f", c*i/60}')"
+# Anything past the cadence plus half an interval is the camera not running,
+# not a slow frame; a motion-only session records no cadence, so 60 s.
+: "${CUT:=$(awk -v i="$IV" 'BEGIN{printf "%.0f", (i > 0 ? i * 1.5 : 60)}')}"
+
+# The frames carry their own clock. timed_concat.py hands ffmpeg one entry per
+# frame, each held for the real time until the next one over a single speed
+# factor, so a second of video covers the same amount of real time everywhere.
+TIMED=1
+SEQ_ARGS=(-fps "$FPS" -cut "$CUT")
+[[ -n "$SPEED" ]] && SEQ_ARGS+=(-speed "$SPEED")
+[[ -n "$FROM" ]] && SEQ_ARGS+=(-from "$FROM")
+[[ -n "$TO" ]] && SEQ_ARGS+=(-to "$TO")
+if ! STATS="$(python3 "$HELIOS_ROOT/tools/timed_concat.py" \
+      "$SDIR/frames" "$SDIR/sequence.ffconcat" "$SDIR/timestamps.tsv" \
+      "${SEQ_ARGS[@]}" 2>&1)"; then
+  # A range was asked for on purpose, so a bad one is an error, not a fallback
+  # to the whole session.
+  [[ -n "$FROM$TO" ]] && die "timed_concat: $STATS"
+  warn "not every frame name carries a timestamp; falling back to one instant per frame"
+  TIMED=0
+fi
+seqstat() { sed -n "s/^$1=//p" <<<"$STATS"; }
+
+if (( TIMED )); then
+  SPEEDUP="$(seqstat speed)"
+  VIDLEN="$(seqstat duration)"
+  SEGS="$(seqstat segments)"
+  CUTSEC="$(seqstat cut)"
+  FRAMECOUNT="$(seqstat frames)"
+  # With a range the count is meant to differ; only an unfiltered run can tell
+  # whether a frame was dropped for its name.
+  [[ -n "$FROM$TO" ]] || (( FRAMECOUNT == COUNT )) \
+    || warn "$(( COUNT - FRAMECOUNT )) frame(s) without a timestamp in the name are left out"
+  info "session   : $SID"
+  [[ -n "$FROM$TO" ]] && info "range     : ${FROM:-start} .. ${TO:-end}"
+  info "frames    : ${FRAMECOUNT} in ${SEGS} stretch$([[ "$SEGS" == 1 ]] || printf es) of continuous time"
+  info "clock     : 1s of video = ${SPEEDUP}s of real time (~${SPEEDUP}x)"
+  info "cut       : $(awk -v s="$CUTSEC" 'BEGIN{ if (s >= 5400) printf "%.1f h", s/3600; else printf "%.0f min", s/60 }') of dead gaps (>${CUT}s) left out"
+  info "video     : ${VIDLEN}s at ${FPS} fps"
+else
+  FRAMECOUNT="$COUNT"
+  SPEEDUP="$(awk -v i="$IV" -v f="$FPS" 'BEGIN{printf "%.0f", i*f}')"
+  VIDLEN="$(awk -v c="$COUNT" -v f="$FPS" 'BEGIN{printf "%.1f", c/f}')"
+  REALLEN="$(awk -v c="$COUNT" -v i="$IV" 'BEGIN{printf "%.1f", c*i/60}')"
+  info "session   : $SID"
+  info "frames    : $COUNT at ${IV}s  (~${REALLEN} min of real time)"
+  info "playback  : ${FPS} fps  ->  ${SPEEDUP}x speedup, ${VIDLEN}s of video"
+fi
+info "encoding  : libx264 crf ${CRF} preset ${PRESET}, ${W}x${H}"
 
 if [[ -z "$OUT" ]]; then
-  OUT="$SDIR/helios_${SID}.mp4"
+  if [[ -n "$FROM$TO" ]]; then
+    # Its own name, so a range render never overwrites the whole session's movie.
+    tag="$(tr -d ':-' <<<"${FROM:-start}..${TO:-end}" | tr ' ' '_')"
+    OUT="$SDIR/helios_${SID}_${tag}.mp4"
+  else
+    OUT="$SDIR/helios_${SID}.mp4"
+  fi
 else
   # Resolved now, because the encode runs from inside the session directory.
   # The directory is checked on its own: joined onto the basename in one
@@ -80,17 +160,15 @@ else
   OUT="$outdir/$(basename "$OUT")"
 fi
 
-info "session   : $SID"
-info "frames    : $COUNT at ${IV}s  (~${REALLEN} min of real time)"
-info "playback  : ${FPS} fps  ->  ${SPEEDUP}x speedup, ${VIDLEN}s of video"
-info "encoding  : libx264 crf ${CRF} preset ${PRESET}, ${W}x${H}"
-
-# Gaps are judged against this session's own interval, so a 20s session is not
-# flagged just because another one used 10s.
-gaps="$(python3 "$HELIOS_ROOT/tools/session_report.py" "$SDIR/frames" "$IV" | sed -n '/^gaps/,$p')"
-if [[ "$gaps" != "gaps      : none" ]]; then
-  warn "discontinuities in this session — the video will jump at these points:"
-  printf '%s\n' "$gaps" >&2
+# In the timed path a long gap is cut, not held, so only the fallback has
+# discontinuities left to warn about. Gaps are judged against this session's own
+# interval, so a 20s session is not flagged just because another used 10s.
+if (( ! TIMED )); then
+  gaps="$(python3 "$HELIOS_ROOT/tools/session_report.py" "$SDIR/frames" "$IV" | sed -n '/^gaps/,$p')"
+  if [[ "$gaps" != "gaps      : none" ]]; then
+    warn "discontinuities in this session — the video will jump at these points:"
+    printf '%s\n' "$gaps" >&2
+  fi
 fi
 
 # Run from inside the session so filter arguments never contain awkward paths.
@@ -98,12 +176,22 @@ cd "$SDIR"
 
 FILTERS=()
 (( DEFLICKER )) && FILTERS+=("deflicker=mode=pm:size=7")
+INPUT=(-framerate "$FPS" -pattern_type glob -i 'frames/*.jpg')
+if (( TIMED )); then
+  INPUT=(-f concat -safe 0 -i sequence.ffconcat)
+fi
 if (( TIMESTAMP )); then
-  python3 "$HELIOS_ROOT/tools/gen_ass.py" "$FPS" "$W" "$H" overlay.ass -frames frames >&2
+  # In the timed path the stamps must follow the concat timings, not 1/fps,
+  # or the clock burned into the picture would contradict the real one.
+  if (( TIMED )); then
+    python3 "$HELIOS_ROOT/tools/gen_ass.py" "$FPS" "$W" "$H" overlay.ass -list timestamps.tsv >&2
+  else
+    python3 "$HELIOS_ROOT/tools/gen_ass.py" "$FPS" "$W" "$H" overlay.ass -frames frames >&2
+  fi
   # The overlay is built from parsed filenames while ffmpeg globs every .jpg,
   # so a frame with an unexpected name would slide the stamps out of step.
   stamps="$(grep -c '^Dialogue' overlay.ass || true)"
-  (( stamps == COUNT )) || warn "overlay carries ${stamps} stamps for ${COUNT} frames; timestamps would drift (a frame with an unparseable name?)"
+  (( stamps == FRAMECOUNT )) || warn "overlay carries ${stamps} stamps for ${FRAMECOUNT} frames; timestamps would drift"
   FILTERS+=("ass=overlay.ass")
 fi
 # h264 needs even dimensions; cheap insurance for odd capture modes. The
@@ -113,10 +201,10 @@ FILTERS+=("scale=trunc(iw/2)*2:trunc(ih/2)*2:out_range=tv" "format=yuv420p")
 CHAIN="$(IFS=,; printf '%s' "${FILTERS[*]}")"
 
 ffmpeg -nostdin -hide_banner -loglevel warning -stats -y \
-  -framerate "$FPS" -pattern_type glob -i 'frames/*.jpg' \
+  "${INPUT[@]}" \
   -vf "$CHAIN" \
-  -c:v libx264 -preset "$PRESET" -crf "$CRF" -pix_fmt yuv420p -color_range tv \
-  -movflags +faststart \
+  -c:v libx264 -preset "$PRESET" -crf "$CRF" -x264-params "fps=$FPS" -pix_fmt yuv420p -color_range tv \
+  -fps_mode vfr -movflags +faststart \
   "$OUT"
 
 ok "wrote $OUT ($(du -h "$OUT" | cut -f1))"

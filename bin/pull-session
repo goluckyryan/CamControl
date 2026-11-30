@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# Pull a session's frames from a remote capture box and file them by day.
+set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
+need rsync
+need ssh
+
+usage() {
+  cat <<USAGE
+usage: bin/pull-session HOST SESSION_ID DEST [-dry-run] [-every MIN]
+
+  HOST           anything ssh accepts (a ~/.ssh/config alias, user@host, ...)
+  SESSION_ID     the session on HOST, read from ~/CamControl/sessions/SESSION_ID/frames/
+  DEST           local folder; frames land in DEST/YYYY-MM-DD-ddd/ (e.g.
+                 2026-11-23-mon) by the date in their filename. A bare name (no /) means \$SESSIONS_DIR/NAME.
+
+Only frames not already filed under DEST are transferred, so re-running is
+cheap. New frames are staged in DEST/.incoming/ and moved into place after
+the transfer; an interrupted run is finished by the next one. session.json
+and controls.json are copied to DEST/ as well. Nothing on HOST is changed.
+
+One dash, long names included.
+
+      -dry-run       show what would be transferred and filed; change nothing
+      -every MIN     repeat every MIN minutes until interrupted
+  -h, -help          this text
+
+example:
+  bin/pull-session pi5-dudu 2026-11-18_172715 helios_moving -every 10
+USAGE
+}
+
+HOST=""; SID=""; DEST=""; DRY=0; EVERY=0
+pos=()
+while (( $# )); do
+  case "$1" in
+    -dry-run)  DRY=1; shift ;;
+    -every)    EVERY="${2:?-every needs a value}"; shift 2 ;;
+    -h|-help)  usage; exit 0 ;;
+    -*)        die_opt "$1" ;;
+    *)         pos+=("$1"); shift ;;
+  esac
+done
+(( ${#pos[@]} == 3 )) || { usage; exit 1; }
+HOST="${pos[0]}"; SID="${pos[1]}"; DEST="${pos[2]}"
+
+# The id goes into a remote shell command, so keep it to plain characters.
+[[ "$SID" =~ ^[A-Za-z0-9._-]+$ ]] || die "session id '$SID' has unexpected characters"
+[[ "$EVERY" =~ ^[0-9]+$ ]] || die "-every needs a whole number of minutes"
+[[ "$DEST" == */* ]] || DEST="$SESSIONS_DIR/$DEST"
+mkdir -p "$DEST"
+DEST="$(cd "$DEST" && pwd)"
+
+REMOTE="CamControl/sessions/$SID"     # relative to the remote home
+INC="$DEST/.incoming"
+NAME_RE='^[0-9]{8}-[0-9]{6}\.jpg$'
+
+# Move every well-named frame in .incoming into its day folder. A name that
+# already exists there is never overwritten: an identical copy is dropped, a
+# differing one is left in .incoming with a warning.
+file_incoming() {
+  [[ -d "$INC" ]] || return 0
+  local dates d dir n moved=0 f
+  dates="$(find "$INC" -maxdepth 1 -type f -name '*.jpg' -printf '%f\n' \
+           | grep -E "$NAME_RE" | cut -c1-8 | sort -u || true)"
+  for d in $dates; do
+    dir="$DEST/$(LC_ALL=C date -d "$d" +%F-%a | tr '[:upper:]' '[:lower:]')"
+    n="$(find "$INC" -maxdepth 1 -type f -name "${d}-??????.jpg" | wc -l)"
+    if (( DRY )); then
+      info "would file ${n} frame(s) into ${dir##*/}/"
+      continue
+    fi
+    mkdir -p "$dir"
+    # mv -n skips names already present; those are dealt with just below.
+    find "$INC" -maxdepth 1 -type f -name "${d}-??????.jpg" -print0 \
+      | xargs -0 -r mv -n -t "$dir" 2>/dev/null || true
+    while IFS= read -r -d '' f; do
+      if cmp -s "$f" "$dir/${f##*/}"; then
+        rm -f "$f"
+      else
+        warn "${f##*/} differs from the copy already in ${dir##*/}/; left in .incoming"
+      fi
+    done < <(find "$INC" -maxdepth 1 -type f -name "${d}-??????.jpg" -print0)
+    moved=$(( moved + n ))
+  done
+  local odd
+  odd="$(find "$INC" -maxdepth 1 -type f -printf '%f\n' | grep -vE "$NAME_RE" || true)"
+  [[ -z "$odd" ]] || warn "unrecognised file(s) left in .incoming: $(tr '\n' ' ' <<<"$odd")"
+  (( DRY )) || (( moved == 0 )) || info "filed ${moved} frame(s)"
+}
+
+local_names() {
+  {
+    find "$DEST" -mindepth 2 -maxdepth 2 -type f -path "$DEST/????-??-??-???/*.jpg" -printf '%f\n'
+    [[ -d "$INC" ]] && find "$INC" -maxdepth 1 -type f -name '*.jpg' -printf '%f\n'
+  } | sort -u
+}
+
+pull_once() {
+  info "── $(date '+%F %T')  ${HOST}:${REMOTE}/frames → ${DEST}"
+  file_incoming      # finish whatever an interrupted run left behind
+
+  local remote_list missing nmiss nremote
+  remote_list="$(mktemp)"; missing="$(mktemp)"
+  ssh -o BatchMode=yes "$HOST" \
+      "find '$REMOTE/frames' -maxdepth 1 -type f -name '*.jpg' -printf '%f\n'" \
+      | { grep -E "$NAME_RE" || true; } | sort -u > "$remote_list" \
+      || die "could not list ${HOST}:${REMOTE}/frames"
+  nremote="$(wc -l < "$remote_list")"
+  comm -23 "$remote_list" <(local_names) > "$missing"
+  nmiss="$(wc -l < "$missing")"
+  info "remote has ${nremote} frame(s); ${nmiss} not here yet"
+
+  if (( nmiss )); then
+    if (( DRY )); then
+      head -3 "$missing" | sed 's/^/  would fetch /' >&2
+      (( nmiss <= 3 )) || info "  ... and $(( nmiss - 3 )) more"
+    else
+      mkdir -p "$INC"
+      rsync -a --files-from="$missing" "$HOST:$REMOTE/frames/" "$INC/"
+      file_incoming
+    fi
+  fi
+  rm -f "$remote_list" "$missing"
+
+  if (( DRY )); then
+    info "would copy session.json, controls.json"
+  else
+    printf '%s\n' session.json controls.json \
+      | rsync -a --ignore-missing-args --files-from=- "$HOST:$REMOTE/" "$DEST/"
+  fi
+
+  local d total=0 c
+  for d in "$DEST"/????-??-??-???; do
+    [[ -d "$d" ]] || continue
+    c="$(find "$d" -maxdepth 1 -type f -name '*.jpg' | wc -l)"
+    total=$(( total + c ))
+    printf '  %s  %5d\n' "${d##*/}" "$c" >&2
+  done
+  if (( total >= nremote )); then
+    ok "local ${total} / remote ${nremote}"
+  else
+    warn "local ${total} / remote ${nremote}"
+  fi
+}
+
+# One run at a time per DEST, so a timer and a hand run can't interleave.
+exec 9>"$DEST/.pull.lock"
+flock -n 9 || die "another pull-session is already working on $DEST"
+
+pull_once
+while (( EVERY > 0 )); do
+  sleep $(( EVERY * 60 ))
+  pull_once
+done
