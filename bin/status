@@ -19,8 +19,15 @@ META="$SDIR/session.json"
 # default on the next line could apply, and print nothing at all.
 [[ -f "$META" ]] || warn "no session.json in $SDIR (interrupted session?); reporting from the frames alone"
 iv="$(session_get "$META" interval_sec || true)"; : "${iv:=$INTERVAL_SEC}"
-# A motion-only session has no cadence to report against.
-mtimed="$(session_get "$META" motion.timed || true)"; : "${mtimed:=True}"
+# Does the session take timed frames? Only a motion-only one does not.
+# motion.timed in session.json means "watching alongside timed frames", so it
+# is also false for a plain timed session with motion off; motion-only is
+# motion enabled AND not timed. Read that way, old sessions report right too.
+mtimed=True
+if [[ "$(session_get "$META" motion.enabled || true)" == "True" &&
+      "$(session_get "$META" motion.timed || true)" == "False" ]]; then
+  mtimed=False
+fi
 
 echo "session   : $(basename "$SDIR")"
 if session_is_running "$SDIR"; then
