@@ -209,6 +209,41 @@ A 30-second interval at 4K fills a disk in a way a 5-minute one does not; check
 `df -h` before committing to a long fast run. `MIN_FREE_MB` refuses to start
 below 2 GB free, which is a floor, not a budget for the run ahead.
 
+## Working hours only
+
+`-hours` and `-days` limit when frames are taken. Outside that window the
+camera is closed: no timed frames and no motion watching. The session itself
+keeps running, so a boot service or a week-long run is still one session.
+
+```sh
+./run.sh -t 5m -hours 05-19 -weekdays     # Mon-Fri 05:00-19:00, nothing else
+./install.sh -t 10m -hours 05-19 -weekdays
+./run.sh -motion-only -hours 19-05        # nights only: someone in the hall
+```
+
+- **Hours** use the 24 h clock. The start is included and the end is not, so
+  `05-19` takes a frame at 05:00:00 but not at 19:00:00. Minutes are fine too
+  (`5:30-19:00`). If the end is earlier than the start, the window runs
+  overnight (`19-05`), and it counts as part of the day it starts on.
+- **Days** accept `mon-fri` (or `-weekdays`), `weekend`, `mon,wed,fri`,
+  `fri-mon`, or `1-5` with 1 = Monday.
+- **On by default:** `config.sh` ships with `ACTIVE_HOURS="05-19"` and
+  `ACTIVE_DAYS="mon-fri"`, so every run and the boot service rest overnight
+  and at weekends. `-always` ignores them for one run (e.g. a weekend test
+  shot); empty them in `config.sh` to shoot around the clock again.
+- The first frame of each window lands **on its opening minute** (05:00:00),
+  and the interval counts on from there. The grid is not carried across a
+  closed stretch.
+- The log says `resting` when the window closes and `active` when it opens.
+  `bin/status` reports the same, and does not count the night as missing
+  frames.
+- `bin/make-movie` already drops gaps longer than 1.5 intervals, so nights and
+  weekends are cut out of the film.
+- A `shot` typed at an `-I` session is still taken outside the window. The
+  `hours` and `days` commands change the window while the session runs.
+- Holidays are not known: a public holiday on a weekday is shot like any
+  other weekday.
+
 ## Motion-triggered frames
 
 `-motion` also watches the scene between the scheduled frames and takes an
@@ -490,6 +525,7 @@ the prompt returns.
 | `cooldown N` | motion spacing, as `-cooldown` |
 | `quality N` | JPEG quality of later frames |
 | `exposure N` `wb N` `focus N` `gain N` | the `FIX_*` value, for later frames |
+| `hours H` / `days D` | the active window, as `-hours` / `-days`; `all` lifts it |
 | `more T` | end `T` later than planned (`30m`, `8h`) |
 | `never` | drop the `-duration` end time |
 | `status` | frames, next shot, when it ends |
@@ -551,6 +587,8 @@ an exported variable of the same name is overwritten by the file.
 | `INTERVAL_SEC` | 300 | seconds between frames; minimum 1 s, see [The interval](#the-interval) | `-t` in `run.sh`, `-i` in `bin/capture`, `interval` in a running `-I` session |
 | `DURATION_SEC` | 0 | stop after this long (s/m/h suffix ok); 0 = until stopped | `-duration` |
 | `SHOT_SETTLE_SEC` | 8 | streaming seconds per shot before the frame is kept | — |
+| `ACTIVE_HOURS` | `05-19` | take frames only in these hours; empty = all day. See [Working hours only](#working-hours-only) | `-hours`, `-always`, `hours` in `-I` |
+| `ACTIVE_DAYS` | `mon-fri` | take frames only on these days; empty = every day | `-days`, `-weekdays`, `-always`, `days` in `-I` |
 | **Motion** | | | |
 | `MOTION` | 0 | 1 = watch for motion in **every** session, not only `-motion` ones | `-motion`, `-no-motion` |
 | `MOTION_ONLY` | 0 | 1 = shoot only on motion; no timed frames | `-motion-only` |
@@ -802,6 +840,7 @@ tools/session_update.py   update session.json
 tools/gen_ass.py          timestamp overlay as subtitles (images never rewritten)
 tools/build_sequence.py   stage an arbitrary folder as an ordered sequence
 tools/timed_concat.py     lay timestamped frames on one uniform clock
+tools/active_window.py    the -hours / -days window: is it open now, and until when
 examples/                 per-folder movie and GIF scripts to copy and edit
 ```
 

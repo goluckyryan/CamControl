@@ -23,6 +23,16 @@ DURATION_SEC=0
 # seven seconds of streaming, so anything under that re-meters per frame.
 SHOT_SETTLE_SEC=8
 
+# --- active window -----------------------------------------------------------
+# Take frames only in these hours and on these days; outside them the camera
+# is closed (no timed frames, no motion watching) but the session keeps
+# running, and the first frame of each window lands on its opening minute.
+# Empty = no limit. Flags: -hours, -days, -weekdays, -always.
+#   ACTIVE_HOURS="05-19"     05:00 up to (not including) 19:00; "19-05" = nights
+#   ACTIVE_DAYS="mon-fri"    also: weekend, mon,wed,fri, 1-5 (1 = Monday)
+ACTIVE_HOURS="05-19"
+ACTIVE_DAYS="mon-fri"
+
 # --- motion ------------------------------------------------------------------
 # bin/capture -motion also watches for motion between the scheduled frames
 # and takes an extra still when something moves. MOTION=1 turns it on for

@@ -4,6 +4,7 @@
 #   ./install.sh                 a frame every ten minutes, from now on
 #   ./install.sh -t 5m           ...every five instead
 #   ./install.sh -t 5m -motion   ...and one whenever something moves
+#   ./install.sh -t 5m -hours 05-19 -weekdays   ...on working days, 05:00-19:00
 #   ./install.sh -uninstall      stop it, disable it, remove the unit
 #
 # The unit is a *user* service — ~/.config/systemd/user/CamControl.service —
@@ -38,6 +39,9 @@ starts can have anything a hand-typed one can: -motion, -motion-only,
   ./install.sh -t 10m                  a frame every ten minutes
   ./install.sh -t 5m -motion           ...plus one on movement
   ./install.sh -motion-only -2k        only movement, at 2560x1440
+  ./install.sh -t 5m -hours 05-19 -weekdays
+                                       working days 05:00-19:00 only; the
+                                       service rests (camera closed) outside
 
 Three flags cannot work here and are refused: -b (systemd owns the
 process), -I (there is no terminal to type at), -ss (there would be

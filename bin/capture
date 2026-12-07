@@ -30,6 +30,20 @@ any session
                      config.sh (now ${MAX_WIDTH}x${MAX_HEIGHT}). A ceiling, not a demand —
                      the largest mode at or below it is used, and capture
                      says so when the camera cannot reach what was asked for
+      -hours H       only take frames between these times, 24 h clock,
+                     start included and end not: 05-19, 5:30-19:00, or
+                     19-05 for a night window (default ACTIVE_HOURS in
+                     config.sh, empty = all day; 'all' lifts it)
+      -days D        only on these days: mon-fri, weekend, mon,wed,fri,
+                     fri-mon, 1-5 with 1 = Monday (default ACTIVE_DAYS,
+                     empty = every day; 'all' lifts it). An overnight
+                     window belongs to the day it starts on
+      -weekdays      the same as -days mon-fri
+      -always        ignore ACTIVE_HOURS and ACTIVE_DAYS for this run
+                     Outside the window the camera is closed: no timed
+                     frames, no motion watching. The session keeps running
+                     and the first frame of each window lands on its
+                     opening minute; make-movie cuts the night out
   -b, -background    detach and return immediately (ignored with -I: an
                      interactive session needs the terminal it was started in)
   -I, -interactive   read commands on stdin while the session runs; see the
@@ -86,6 +100,8 @@ talking to a running session (with -I)
       wb N                 FIX_WB for later frames
       focus N              FIX_FOCUS for later frames
       gain N               FIX_GAIN for later frames
+      hours H              the active hours, as -hours ('all' lifts them)
+      days D               the active days, as -days ('all' lifts them)
       more T               end T later than the current end time (30m, 8h)
       never                cancel the end time -duration set
       status               what is running: frames, next shot, end time
@@ -113,6 +129,7 @@ USAGE
 INTERVAL="$INTERVAL_SEC"; DURATION="${DURATION_SEC:-0}"
 DEV_ARG="${DEVICE:-}"; NAME=""; BACKGROUND=0; INTERACTIVE=0
 MOTION_ON="$MOTION"; MOTION_ONLY="$MOTION_ONLY"
+WIN_HOURS="${ACTIVE_HOURS:-}"; WIN_DAYS="${ACTIVE_DAYS:-}"
 ORIG_ARGS=("$@")
 
 while (( $# )); do
@@ -132,6 +149,10 @@ while (( $# )); do
     -hot)            MOTION_HOT=1; shift ;;
     -no-hot)         MOTION_HOT=0; shift ;;
     -4k|-4K|-2k|-2K|-1k|-1K) res_preset "$1"; shift ;;
+    -hours)          WIN_HOURS="${2:?-hours needs a value, e.g. 05-19}"; shift 2 ;;
+    -days)           WIN_DAYS="${2:?-days needs a value, e.g. mon-fri}"; shift 2 ;;
+    -weekdays)       WIN_DAYS="mon-fri"; shift ;;
+    -always)         WIN_HOURS=""; WIN_DAYS=""; shift ;;
     -h|-help)        usage; exit 0 ;;
     *)               die_opt "$1" ;;
   esac
@@ -160,6 +181,13 @@ fi
 DUR_SECS="$(to_seconds "$DURATION" 2>/dev/null)" \
   || die "cannot read '$DURATION' as a time: use a number with s, m or h (e.g. 30m, 8h), or 0 for no limit"
 DURATION="$(awk -v d="$DUR_SECS" 'BEGIN{printf "%.0f", d}')"
+
+# The active window: the hours and days frames may be taken. Read by the same
+# tool at startup and from the console, so both refuse the same specs with the
+# same words. WIN_ON=0 is "always", and then nothing below asks the clock.
+win_describe() { python3 "$HELIOS_ROOT/tools/active_window.py" describe "$1" "$2"; }
+WIN_DESC="$(win_describe "$WIN_HOURS" "$WIN_DAYS")" || die "$WIN_DESC"
+[[ "$WIN_DESC" == "always" ]] && WIN_ON=0 || WIN_ON=1
 
 # A name becomes a directory under sessions/ and a value in session.json, so
 # keep it to characters that cannot traverse a path or need quoting.
@@ -356,6 +384,9 @@ if [[ "$MOTION_ON" == "1" ]]; then
     info "motion    : on — sens ${MOTION_SENS}%, cooldown ${MOTION_COOLDOWN_SEC}s${MOTION_DELAY_SUMMARY}, watching $MOTION_MODE"
   fi
 fi
+if (( WIN_ON )); then
+  info "active    : $WIN_DESC — camera closed outside it"
+fi
 info "frames    : $FRAMES"
 
 # --- lifecycle -------------------------------------------------------------
@@ -542,6 +573,7 @@ finalize() {
       -set "motion.cooldown_sec=$MOTION_COOLDOWN_SEC" \
       -set "motion.delay_sec=$MOTION_DELAY_SEC" \
       -set "jpeg_quality=$JPEG_QUALITY" \
+      -set "active=$WIN_DESC" -set "active_hours=$WIN_HOURS" -set "active_days=$WIN_DAYS" \
       -set "duration_sec=$((( DUR_END > 0 ? DUR_END - SESSION_START : 0 )))" \
       -controls "$SDIR/controls.json" -report || true
   fi
@@ -559,10 +591,11 @@ echo $$ > "$SDIR/capture.pid"
 python3 - "$META" "$SID" "$DEV" "$CARD" "$FMT" "$W" "$H" "$CAPFPS" \
                   "$INTERVAL" "$DURATION" "$JPEG_QUALITY" \
                   "$MOTION_ON" "$MOTION_ONLY" "$MOTION_SENS" "$MOTION_COOLDOWN_SEC" "$MOTION_DELAY_SEC" \
-                  "$INTERACTIVE" <<'PY' || die "could not write $META"
+                  "$INTERACTIVE" "$WIN_HOURS" "$WIN_DAYS" "$WIN_DESC" <<'PY' || die "could not write $META"
 import json, sys, datetime
 
-path, sid, dev, card, fmt, w, h, capfps, iv, dur, q, motion_on, motion_only, sens, cooldown, delay, interactive = sys.argv[1:18]
+path, sid, dev, card, fmt, w, h, capfps, iv, dur, q, motion_on, motion_only, sens, cooldown, delay, interactive, \
+    win_hours, win_days, win_desc = sys.argv[1:21]
 
 
 def num(s):
@@ -582,6 +615,9 @@ json.dump({
   "duration_sec": int(dur),
   "jpeg_quality": int(q),
   "interactive": interactive == "1",
+  # The hours/days frames may be taken in, as typed; "active" is the readable
+  # form, "always" when neither limits anything.
+  "active": win_desc, "active_hours": win_hours, "active_days": win_days,
   "motion": {
     "enabled": motion_on == "1",
     "timed": motion_on == "1" and motion_only != "1",
@@ -783,6 +819,29 @@ handle_cmd() {
         info "$(printf '%-10s: %s applied from the next shot (the camera clamps it)' "$verb" "$arg")"
       else warn "${verb} must be a whole number (the camera's own units), got '$arg'"; fi ;;
 
+    hours|days)
+      local h="$WIN_HOURS" d="$WIN_DAYS" desc
+      [[ "$verb" == hours ]] && h="$arg" || d="$arg"
+      if [[ -z "$arg" ]]; then
+        warn "$verb needs a value: e.g. 'hours 05-19', 'days mon-fri', or 'all' to lift it"
+      elif ! desc="$(win_describe "$h" "$d")"; then
+        warn "$desc"
+      else
+        WIN_HOURS="$h"; WIN_DAYS="$d"; WIN_DESC="$desc"
+        [[ "$desc" == "always" ]] && WIN_ON=0 || WIN_ON=1
+        WIN_REST_UNTIL=0
+        # A grid parked at the next opening was put there by the old window;
+        # bring it back to now and let the loop re-place it under the new one.
+        if [[ "$MOTION_ONLY" != "1" ]] && (( SCHED_START > now )); then
+          SCHED_START="$now"; SCHED_N=0
+        fi
+        if (( WIN_ON )); then
+          info "active    : $WIN_DESC from now"
+        else
+          info "active    : always — no hours or days limit"
+        fi
+      fi ;;
+
     more)
       local add
       if ! add="$(to_seconds "$arg" 2>/dev/null)"; then
@@ -801,6 +860,13 @@ handle_cmd() {
     status)
       local n; n="$(find "$FRAMES" -maxdepth 1 -name '*.jpg' 2>/dev/null | wc -l)"
       info "frames    : $n  (shots $SHOTS, motion $MOTION_SHOTS, misses $MISSES)"
+      if (( WIN_ON )) && win_state "$now"; then
+        if [[ "$WIN_STATE" == open ]]; then
+          info "active    : $WIN_DESC — open until $(win_when "$WIN_EDGE")"
+        else
+          info "active    : $WIN_DESC — closed until $(win_when "$WIN_EDGE")"
+        fi
+      fi
       if [[ "$MOTION_ONLY" == "1" ]]; then
         info "watching  : sens ${MOTION_SENS}%, cooldown ${MOTION_COOLDOWN_SEC}s, delay ${MOTION_DELAY_SEC}s, hot ${MOTION_HOT:-0}"
       elif [[ -n "$NEXT_TARGET" ]]; then
@@ -854,6 +920,11 @@ commands — one per line, obeyed at the top of the session's loop
   focus N              FIX_FOCUS for later frames, 0..250 step 5 on a C920e;
                        ignored by a fixed-focus camera
   gain N               FIX_GAIN for later frames, 0..255
+  hours H              the hours frames may be taken in, as -hours: 05-19,
+                       5:30-19:00, 19-05 overnight; 'all' lifts the limit.
+                       Outside them the camera is closed, motion included
+  days D               the days frames may be taken on, as -days: mon-fri,
+                       weekend, mon,wed,fri, 1-5; 'all' lifts the limit
   more T               push the end time T later than it is now (30m, 8h);
                        with no end time set, T counts from now
   never                cancel the end time -duration set, so the session
@@ -945,13 +1016,50 @@ watch_backoff() {
   sleep_interruptible 5
 }
 
+# Where the active window stands at epoch $1: sets WIN_STATE (open/closed) and
+# WIN_EDGE (when that changes). Returns 1 if there is no window or the tool
+# could not answer, and the loops then shoot as if there were no window: a
+# broken clock check must not silently stop a run from recording.
+WIN_STATE=""; WIN_EDGE=0
+WIN_REST_UNTIL=0   # the opening the last "resting" message announced
+win_state() {
+  (( WIN_ON )) || return 1
+  local r
+  if ! r="$(python3 "$HELIOS_ROOT/tools/active_window.py" state "$WIN_HOURS" "$WIN_DAYS" "$1")"; then
+    warn "active window: $r — shooting as if there were none"
+    return 1
+  fi
+  read -r WIN_STATE WIN_EDGE <<< "$r"
+}
+win_when() { date -d "@$1" '+%a %Y-%m-%d %H:%M'; }
+
+# The window is closed now: say so once per closure, then sleep until it opens
+# (or the end deadline, or a command), with the camera released.
+win_rest() {
+  local until="$1" nowt
+  if (( WIN_REST_UNTIL != until )); then
+    WIN_REST_UNTIL="$until"
+    info "resting   : outside $WIN_DESC — camera closed until $(win_when "$until")"
+  fi
+  (( DUR_END > 0 && until > DUR_END )) && until=$DUR_END
+  nowt="$(date +%s)"
+  sleep_interruptible $(( until - nowt ))
+}
+
+# Back inside the window after a rest: say so once.
+win_resumed() {
+  (( WIN_REST_UNTIL )) || return 0
+  WIN_REST_UNTIL=0
+  info "active    : window open until $(win_when "$WIN_EDGE")"
+}
+
 # Fire on a schedule anchored to the session start, so the time each shot takes
 # cannot accumulate into drift across a multi-day run. Motion watching fills
 # the idle gaps; it never moves the anchor, so the grid is the same whether or
 # not anything moves. A typed 'interval' is the one thing that moves it: the
 # new cadence starts over from the moment the command lands.
 shot_loop() {
-  local target now delay out watch_end mute nowt
+  local target now delay out watch_end mute nowt win_close
   SCHED_START="$(date +%s)"
   SCHED_N=0
   while (( STOP == 0 )); do
@@ -967,8 +1075,27 @@ shot_loop() {
     # kills a frame mid-flight: the sleep and the watch window are clamped to
     # it, and the loop ends on reaching it.
     if (( DUR_END > 0 && now >= DUR_END )); then break; fi
+    # The active window. A slot that falls outside it is never shot: the grid
+    # is re-anchored on the next opening instead, so each window's first frame
+    # lands on its opening minute and the cadence runs from there. And while
+    # the window is shut now, nothing — not even the watcher — holds the camera.
+    win_close=0
+    if win_state "$target" && [[ "$WIN_STATE" == closed ]]; then
+      SCHED_START="$WIN_EDGE"; SCHED_N=0
+      continue
+    fi
+    if win_state "$now"; then
+      if [[ "$WIN_STATE" == closed ]]; then
+        win_rest "$WIN_EDGE"
+        continue
+      fi
+      win_resumed
+      win_close="$WIN_EDGE"
+    fi
     delay=$(( target - now ))
     if (( DUR_END > 0 && delay > DUR_END - now )); then delay=$(( DUR_END - now )); fi
+    # Wake at the closing time too, so the rest is announced when it begins.
+    if (( win_close > 0 && delay > win_close - now )); then delay=$(( win_close - now )); fi
     if (( delay > 0 )); then
       if [[ "$MOTION_ON" == "1" ]] && (( delay >= MOTION_IDLE_FLOOR )); then
         # Stop watching a few seconds early: whatever the watch decided, the
@@ -976,6 +1103,7 @@ shot_loop() {
         # at the boundary is how two shots collide in the same second.
         watch_end=$(( target - 2 ))
         (( DUR_END > 0 && watch_end > DUR_END - 2 )) && watch_end=$(( DUR_END - 2 ))
+        (( win_close > 0 && watch_end > win_close )) && watch_end=$win_close
         # One frame of any kind per cooldown window, and the handover from
         # watcher to shot costs a second or two on its own. Waiting it out is
         # bounded by the end of the window, never the other way round: the
@@ -1056,6 +1184,17 @@ motion_loop() {
       sleep_interruptible $(( DUR_END - nowt ))
       break
     fi
+    # Outside the active window the watcher is not opened at all; inside it, a
+    # window never runs past the closing time.
+    local win_close=0
+    if win_state "$nowt"; then
+      if [[ "$WIN_STATE" == closed ]]; then
+        win_rest "$WIN_EDGE"
+        continue
+      fi
+      win_resumed
+      win_close="$WIN_EDGE"
+    fi
     # One frame of any kind per cooldown window, checked here rather than only
     # after a frame arrives: a frame taken from the console has to hold the
     # watcher off just as much as a triggered one, or the movement that has
@@ -1069,6 +1208,7 @@ motion_loop() {
     fi
     watch_end=$(( nowt + MOTION_WINDOW_SEC ))
     (( DUR_END > 0 && watch_end > DUR_END - 3 )) && watch_end=$(( DUR_END - 3 ))
+    (( win_close > 0 && watch_end > win_close )) && watch_end=$win_close
 
     wrc=0; w0="$nowt"
     motion_watch "$DEV" "$watch_end" || wrc=$?

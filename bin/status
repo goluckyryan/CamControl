@@ -36,6 +36,23 @@ else
   echo "interval  : none (motion only)"
 fi
 echo "started   : $(session_get "$META" started)"
+# The active window, if the session had one; older sessions have no key.
+ahours="$(session_get "$META" active_hours || true)"
+adays="$(session_get "$META" active_days || true)"
+aw_state() { python3 "$HELIOS_ROOT/tools/active_window.py" state "$ahours" "$adays" "$@" 2>/dev/null; }
+active="$(session_get "$META" active || true)"
+if [[ -n "$active" && "$active" != "always" ]]; then
+  if session_is_running "$SDIR" && st="$(aw_state)"; then
+    read -r aw edge <<< "$st"
+    if [[ "$aw" == open ]]; then
+      echo "active    : $active — open until $(date -d "@$edge" '+%a %H:%M')"
+    else
+      echo "active    : $active — ${C_YEL}resting${C_OFF}, camera closed until $(date -d "@$edge" '+%a %H:%M')"
+    fi
+  else
+    echo "active    : $active"
+  fi
+fi
 
 misses="$(session_get "$META" misses || true)"
 [[ -n "$misses" && "$misses" != "0" ]] && echo "misses    : ${C_YEL}${misses}${C_OFF} (shots that produced no frame)"
@@ -84,8 +101,19 @@ if session_is_running "$SDIR"; then
     age=$(awk -v l="$last" 'BEGIN{printf "%.0f", systime()-l}')
     # an if-statement, not A && B: as the script's last executed command a
     # false test would become bin/status's own exit code.
+    # Off hours are silence by design: the window has to have been open for
+    # the whole three intervals before a missing frame means anything.
     if (( age > 3 * ${iv%.*} )); then
-      warn "last frame was ${age}s ago — expected one every ${iv}s"
+      quiet=0
+      if [[ -n "$active" && "$active" != "always" ]]; then
+        for t in "$(date +%s)" "$(( $(date +%s) - 3 * ${iv%.*} ))"; do
+          st="$(aw_state "$t" || true)"
+          [[ "$st" == closed* ]] && quiet=1
+        done
+      fi
+      if (( quiet == 0 )); then
+        warn "last frame was ${age}s ago — expected one every ${iv}s"
+      fi
     fi
   fi
 fi

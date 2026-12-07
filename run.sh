@@ -49,6 +49,15 @@ any session — passed straight through to bin/capture
       -device PATH       capture device (default DEVICE in config.sh: empty
                          = auto-detect)
       -name NAME         session folder name (default: timestamp)
+      -hours H           only take frames in these hours, 24 h clock,
+                         end excluded: 05-19, 5:30-19:00, 19-05 overnight
+                         (default ACTIVE_HOURS in config.sh = all day)
+      -days D            only on these days: mon-fri, weekend, mon,wed,fri,
+                         1-5 with 1 = Monday (default ACTIVE_DAYS = every day)
+      -weekdays          the same as -days mon-fri
+      -always            ignore ACTIVE_HOURS / ACTIVE_DAYS for this run
+                         Outside the window the camera is closed, motion
+                         included; the session keeps running
       -4k, -2k, -1k      frame size for this run, instead of MAX_WIDTH and
                          MAX_HEIGHT in config.sh (now ${MAX_WIDTH}x${MAX_HEIGHT}):
                          3840x2160, 2560x1440 or 1920x1080. A ceiling, not a
@@ -105,6 +114,8 @@ examples:
   ./run.sh -t 30s -b                     every thirty seconds, in the background
   ./run.sh -t 5m -I                      ...and type 'shot' or 'interval 30s'
                                          at it whenever
+  ./run.sh -t 5m -hours 05-19 -weekdays  working hours only: nothing from
+                                         19:00 to 05:00, nor at weekends
 
   # timed frames, plus one on movement
   ./run.sh -t 5m -motion                 watch between the scheduled frames
